@@ -1,0 +1,147 @@
+# osquery-ai-inventory
+
+A single-file Python script that uses [osquery](https://osquery.io) to find the AI software running on a machine:
+
+- **Local LLM runtimes**: Ollama, LM Studio, llama.cpp, vLLM, MLX LM, Jan, GPT4All, LocalAI and others, including the ports they listen on and the models on disk
+- **Agents and agent hosts**: Claude Desktop, Claude Code, Cursor, Windsurf, VS Code, Codex CLI, Gemini CLI, Aider, Goose, OpenCode and Python agent frameworks
+- **MCP servers**
+  - **Running**: HTTP/SSE servers (a process with a listening port) and stdio servers (a child process of an agent host)
+  - **Configured**: servers declared in client config files, parsed into name, transport and command/URL
+- **Installed software**: AI apps, global npm and Python packages, and AI-related Docker containers
+
+It is read-only, has no Python dependencies, and prints a table report or JSON.
+
+## Requirements
+
+| Requirement | Notes |
+|---|---|
+| Python **3.9+** | Standard library only. TOML configs (Codex CLI) need Python 3.11+ to be parsed. |
+| osquery (`osqueryi`) | Any recent 5.x release. |
+| macOS or Linux | Windows is untested. |
+
+## Installation
+
+### 1. Install osquery
+
+**macOS**
+
+```bash
+brew install --cask osquery
+```
+
+or download the `.pkg` from <https://osquery.io/downloads>.
+
+**Debian / Ubuntu**
+
+```bash
+sudo mkdir -p /etc/apt/keyrings
+curl -fsSL https://pkg.osquery.io/deb/pubkey.gpg | sudo tee /etc/apt/keyrings/osquery.asc >/dev/null
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/osquery.asc] https://pkg.osquery.io/deb deb main" \
+  | sudo tee /etc/apt/sources.list.d/osquery.list
+sudo apt-get update && sudo apt-get install osquery
+```
+
+**RHEL / Fedora**
+
+```bash
+curl -L https://pkg.osquery.io/rpm/GPG | sudo tee /etc/pki/rpm-gpg/RPM-GPG-KEY-osquery
+sudo yum-config-manager --add-repo https://pkg.osquery.io/rpm/osquery-s3-rpm.repo
+sudo yum-config-manager --enable osquery-s3-rpm-repo
+sudo yum install osquery
+```
+
+Check it works:
+
+```bash
+osqueryi --version
+```
+
+### 2. Get the script
+
+```bash
+git clone <this-repo-url> osquery-ai-inventory
+cd osquery-ai-inventory
+```
+
+There is nothing else to install, so there is no `pip install` step.
+
+## Usage
+
+```bash
+python3 ai_inventory.py                # table report
+sudo python3 ai_inventory.py           # recommended: see every user's processes
+python3 ai_inventory.py --json > inventory.json
+python3 ai_inventory.py --deep         # also search ~/*/.mcp.json, .cursor/mcp.json, .vscode/mcp.json (3 levels deep)
+python3 ai_inventory.py --osqueryi /path/to/osqueryi
+python3 ai_inventory.py --no-color
+```
+
+`osqueryi` is found on `PATH` or in the usual install locations (`/usr/local/bin`, `/opt/homebrew/bin`, `/opt/osquery/bin`, `/Applications/osquery.app/...`).
+
+A scan takes roughly 10 seconds, most of it osquery startup per query.
+
+### Reading the output
+
+| Section | What it means |
+|---|---|
+| Local LLM runtimes | A matching process, plus its listening address. `ALL INTERFACES` (shown in red) means the API is reachable from the network, not just localhost. |
+| Models on disk | Ollama manifests, plus model files over 100 MB in the LM Studio, Hugging Face, GPT4All and Jan folders. |
+| Agents and agent hosts | Running agent apps and CLIs. Electron helper processes are ignored. |
+| MCP servers (running) | `HTTP/SSE server (listening)` is a process with a port. `stdio (child of host)` is a process spawned by an agent host or matching MCP naming. `stdio -> remote bridge` is `mcp-remote`, `mcp-proxy` or similar, which talks stdio locally and HTTP to a remote server. `#` is how many identical instances are running. |
+| MCP servers (configured) | Parsed from client config files: Claude Desktop, Claude Code (`~/.claude.json`, including per-project servers), Cursor, Windsurf, VS Code, Codex CLI, Gemini CLI, Zed, Cline and Goose (listed only, YAML is not parsed). |
+| AI-related listening ports | Listeners owned by anything classified above, plus the well-known ports 11434, 1234, 1337 and 4891. |
+
+## How detection works
+
+Everything starts as an osquery query. The script runs a few of them and classifies the rows in Python.
+
+| Signal | osquery tables |
+|---|---|
+| Runtimes, agents, MCP processes and parent/child relationships | `processes` |
+| Ports and bind address | `listening_ports` |
+| Config files and model files | `file`, `users` |
+| Installed software | `apps` (macOS), `npm_packages`, `python_packages`, `docker_containers` |
+
+Core queries, if you want to run them yourself in `osqueryi`:
+
+```sql
+-- processes, to be matched against agent / runtime / MCP signatures
+SELECT pid, parent, name, path, cmdline FROM processes;
+
+-- what is listening, joined back to the process
+SELECT p.name, p.cmdline, l.address, l.port
+FROM listening_ports l JOIN processes p USING (pid) WHERE l.port != 0;
+
+-- MCP client configs
+SELECT path FROM file WHERE path = '/Users/you/Library/Application Support/Claude/claude_desktop_config.json';
+```
+
+## Limitations
+
+- **osquery does not see network payloads.** A listening port is only a candidate until you probe it. The script cannot confirm that `/mcp` or `/sse` speaks MCP.
+- **stdio servers have no port.** They are inferred from the command line (`mcp`, `fastmcp`, `@modelcontextprotocol/...`) or from being an interpreter (`node`, `python`, `uvx` and so on) under a known agent host. Servers with unusual names under an unknown host can be missed. Unrelated child processes of an agent can be listed as candidates.
+- **Short-lived processes** can start and exit between scans. For continuous coverage, run the same queries through `osqueryd` with differential scheduling.
+- **Remote MCP** servers reached by a client directly (a connector inside Claude or Cursor, for example) appear only as outbound TLS connections and are not detected. Servers reached through `mcp-remote` are.
+- **Containers.** Docker-hosted MCP servers show up under Docker containers or as `docker run -i ...` processes, not as native processes.
+- **Permissions.** Without root, osquery may hide other users' command lines. On macOS, reading some folders (`~/Library`, Desktop and so on) may need Full Disk Access for your terminal. Missing sections are reported under "Notes / warnings".
+
+## Privacy
+
+The script only reads local state and sends nothing anywhere. Secrets are redacted from output: flag values like `--token xyz`, `Bearer` tokens, common API-key shapes, and URL query strings and credentials are replaced with `***`. Environment variable **values** from MCP configs are never printed, only the key names. Review `--json` output before sharing it, because it still contains hostnames, usernames and file paths.
+
+## Customizing
+
+All signatures sit at the top of [`ai_inventory.py`](ai_inventory.py):
+
+- `RUNTIME_RULES`, `AGENT_RULES`: process matchers (name, path, command line)
+- `MCP_RE`, `BRIDGE_RE`, `INTERPRETERS`: MCP process heuristics
+- `CONFIG_FILES`: config locations to parse (relative to each home directory)
+- `MODEL_LOCATIONS`, `KNOWN_AI_PORTS`, `APP_RE`, `NPM_RE`, `PY_RE`: software and model discovery
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+These cover redaction, config parsing and process classification. They do not need osquery.
