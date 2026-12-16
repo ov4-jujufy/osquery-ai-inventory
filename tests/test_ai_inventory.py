@@ -77,6 +77,67 @@ class HeuristicTests(unittest.TestCase):
         self.assertFalse(ai.ENV_RE.match("STRIPE_API_KEY"))
 
 
+class PackageTests(unittest.TestCase):
+    def test_nix_manifest_v2_and_env(self):
+        import json, tempfile
+        d = tempfile.mkdtemp()
+        j = os.path.join(d, "manifest.json")
+        with open(j, "w") as f:
+            json.dump({"version": 2, "elements": {"ripgrep": {"storePaths": ["/nix/store/" + "a" * 32 + "-ripgrep-14.1.0"]},
+                                                   "ollama": {"storePaths": ["/nix/store/" + "b" * 32 + "-ollama-0.5.4"]}}}, f)
+        rows = {(r["name"], r["version"]) for r in ai.parse_nix_manifest(j)}
+        self.assertEqual(rows, {("ripgrep", "14.1.0"), ("ollama", "0.5.4")})
+        n = os.path.join(d, "manifest.nix")
+        with open(n, "w") as f:
+            f.write('[ { name = "hello-2.12"; outPath = "/nix/store/x"; } ]')
+        self.assertEqual([(r["name"], r["version"]) for r in ai.parse_nix_manifest(n)], [("hello", "2.12")])
+
+    def test_nix_name_version_and_py_env(self):
+        self.assertEqual(ai.nix_name_version("/nix/store/" + "c" * 32 + "-python3.12-requests-2.32.3"), ("python3.12-requests", "2.32.3"))
+        self.assertEqual(ai.py_env("/home/u/.local/share/uv/tools/aider/lib/python3.12/site-packages/x"), "uv tool: aider")
+        self.assertEqual(ai.py_env("/home/u/proj/.venv/lib/python3.12/site-packages/x"), "venv: .venv")
+
+
+class DockerTests(unittest.TestCase):
+    class FakeOsq:
+        warnings = []
+
+        def __init__(self, tables):
+            self.tables = tables
+
+        def query(self, sql, label=""):
+            for name, rows in self.tables.items():
+                if f"FROM {name}" in sql:
+                    return rows
+            return []
+
+    def test_container_classification_and_port_map(self):
+        from unittest import mock
+        osq = self.FakeOsq({
+            "docker_containers": [
+                {"id": "1", "name": "/llm", "image": "ollama/ollama:latest", "command": "serve", "state": "running", "status": "Up", "env_variables": "[]"},
+                {"id": "2", "name": "/tool", "image": "myorg/api:1", "command": "python server.py --mcp", "state": "running", "status": "Up",
+                 "env_variables": '["ANTHROPIC_API_KEY=sk-secret-value","PATH=/bin"]'},
+                {"id": "3", "name": "/web", "image": "nginx:latest", "command": "nginx", "state": "running", "status": "Up", "env_variables": "[]"},
+            ],
+            "docker_container_ports": [{"id": "1", "type": "tcp", "port": "11434", "host_ip": "0.0.0.0", "host_port": "11434"},
+                                       {"id": "2", "type": "tcp", "port": "8000", "host_ip": "127.0.0.1", "host_port": "8000"}],
+            "docker_images": [{"id": "sha256:abcdef1234567890", "tags": "mcp/filesystem:latest"}, {"id": "sha256:ffff", "tags": "redis:7"}],
+        })
+        with mock.patch("ai_inventory.os.path.exists", return_value=True):
+            containers, images, port_map = ai.find_docker(osq, everything=False)
+        names = {c["name"] for c in containers}
+        self.assertEqual(names, {"llm", "tool"})
+        tool = next(c for c in containers if c["name"] == "tool")
+        self.assertIn("env: ANTHROPIC_API_KEY", tool["why"])
+        self.assertNotIn("sk-secret-value", str(containers))
+        self.assertEqual(set(port_map), {11434, 8000})
+        self.assertEqual([i["tags"] for i in images], ["mcp/filesystem:latest"])
+
+    def test_known_ports_include_model_runner(self):
+        self.assertEqual(ai.KNOWN_AI_PORTS[12434], "Docker Model Runner")
+
+
 class ClassifyTests(unittest.TestCase):
     def proc(self, pid, parent, name, cmdline, path=""):
         return {"pid": pid, "parent": parent, "name": name, "path": path or name, "cmdline": cmdline,

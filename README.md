@@ -7,7 +7,8 @@ A single-file Python script that uses [osquery](https://osquery.io) to find the 
 - **MCP servers**
   - **Running**: HTTP/SSE servers (a process with a listening port) and stdio servers (a child process of an agent host)
   - **Configured**: servers declared in client config files, parsed into name, transport and command/URL
-- **Installed software**: AI apps, global npm and Python packages, and AI-related Docker containers
+- **Docker / Docker Desktop**: running AI/MCP containers (with published ports), AI images, the Docker Model Runner API and its models, and MCP Toolkit servers
+- **Installed software**: apps, npm packages (global and `npx` cache), pip / uv / venv Python packages, Nix profile packages, and Docker containers. By default only AI/MCP-related ones are shown, and `--all-packages` lists everything.
 
 It is read-only, has no Python dependencies, and prints a table report or JSON.
 
@@ -75,6 +76,7 @@ python3 ai_inventory.py --deep         # also search ~/*/.mcp.json, .cursor/mcp.
 python3 ai_inventory.py --probe        # also ask your own local listeners "are you MCP / an LLM API?"
 python3 ai_inventory.py --probe-all    # probe every TCP listener you own, not just suspects
 python3 ai_inventory.py --no-dns       # skip resolving LLM API hostnames
+python3 ai_inventory.py --all-packages # list EVERY npm / pip / nix package (and app, container), not just AI-related ones
 python3 ai_inventory.py --osqueryi /path/to/osqueryi
 python3 ai_inventory.py --no-color
 ```
@@ -115,6 +117,20 @@ Still invisible or uncertain:
 - **Hosted APIs behind CDNs** whose IPs change, so egress matching can miss.
 - Other users' processes, unless you run with `sudo`.
 
+### Docker and Docker Desktop
+
+Containers run inside a Linux VM, so their processes are invisible to host process tables. The script uses what Docker exposes on the host instead:
+
+| What | How it's found |
+|---|---|
+| Running containers, published ports, images | osquery `docker_containers`, `docker_container_ports`, `docker_images` (via the Docker socket). Flagged by image name (`ollama`, `vllm`, `mcp/…`, `ai/…`), a command that mentions MCP, a published AI port, or AI-related env var **names** (values are discarded). |
+| Docker Model Runner | Shows up as `com.docker.backend` listening on `127.0.0.1:12434`; models are read from `~/.docker/models/models.json`. |
+| Docker MCP Toolkit | Enabled servers per profile are read from `~/.docker/mcp/mcp-toolkit.db` (read-only, the `secrets` column is never selected) and the legacy `registry.yaml`. |
+| Published ports | Listeners owned by `com.docker.backend` are mapped back to the container that publishes them. With `--probe` every published TCP port of a running container is probed, which catches a custom MCP server inside a generic image. |
+| `docker run -i mcp/…` (stdio) | Seen as a `docker` process under the agent host, and as a running container. |
+
+Limits: osquery only lists **running** containers, and it needs the Docker socket to be reachable. Stdio MCP servers inside a container that has no published port can't be confirmed, only inferred from image, command or env names.
+
 ## How detection works
 
 Everything starts as an osquery query. The script runs a few of them and classifies the rows in Python.
@@ -126,7 +142,7 @@ Everything starts as an osquery query. The script runs a few of them and classif
 | AI-related env var names | `process_envs` (key column only) |
 | Ports and bind address | `listening_ports` |
 | Config files and model files | `file`, `users` |
-| Installed software | `apps` (macOS), `npm_packages`, `python_packages`, `docker_containers` |
+| Installed software | `apps` (macOS), `npm_packages`, `python_packages`, `docker_containers`; Nix has no osquery table, so profile `manifest.json` / `manifest.nix` files are found with `file` and parsed (`--all-packages` also uses `nix-store -q --requisites` if the Nix CLI is installed) |
 
 Core queries, if you want to run them yourself in `osqueryi`:
 
@@ -150,6 +166,13 @@ SELECT path FROM file WHERE path = '/Users/you/Library/Application Support/Claud
 - **Remote MCP** servers reached by a client directly (a connector inside Claude or Cursor, for example) appear only as outbound TLS connections and are not detected. Servers reached through `mcp-remote` are.
 - **Containers.** Docker-hosted MCP servers show up under Docker containers or as `docker run -i ...` processes, not as native processes.
 - **Permissions.** Without root, osquery may hide other users' command lines. On macOS, reading some folders (`~/Library`, Desktop and so on) may need Full Disk Access for your terminal. Missing sections are reported under "Notes / warnings".
+
+### Package listing notes
+
+- **npm:** top-level packages from global `node_modules` (system, Homebrew, nvm, fnm, pnpm, Volta, Bun, `~/.npm-global`) and the `npx` cache (`~/.npm/_npx/*`, where `npx -y some-mcp-server` installs). Dependencies of dependencies are skipped. The `SCOPE` column says global or npx cache.
+- **pip:** everything osquery's `python_packages` finds, with an `ENVIRONMENT` column (`uv tool: x`, `venv: x`, or system / user).
+- **Nix:** packages from profile manifests only (`nix profile` and `nix-env`). NixOS system packages and `nix develop` shells are not listed. Without `--all-packages` the Nix list is filtered by AI-related names.
+- Project-local `node_modules` and virtualenvs that no process is using are not searched. Use `--json` with `--all-packages` for large machines.
 
 ## Privacy
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import glob
 import http.client
 import json
 import os
@@ -18,6 +19,7 @@ import re
 import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -57,7 +59,7 @@ BRIDGE_RE = re.compile(r"mcp-remote|mcp-proxy|mcp_proxy|supergateway", re.I)
 HTTP_HINT_RE = re.compile(r"--transport[= ](http|sse|streamable)|--sse|--http|streamable-http", re.I)
 
 # Ports that are a strong signal on their own.
-KNOWN_AI_PORTS = {11434: "Ollama", 1234: "LM Studio", 1337: "Jan", 4891: "GPT4All"}
+KNOWN_AI_PORTS = {11434: "Ollama", 1234: "LM Studio", 1337: "Jan", 4891: "GPT4All", 12434: "Docker Model Runner"}
 
 
 def _lower(p):
@@ -130,12 +132,13 @@ MODEL_LOCATIONS = [
 MIN_MODEL_BYTES = 100 * 1000 * 1000
 
 APP_RE = re.compile(r"^(Claude|Cursor|Windsurf|Ollama|LM Studio|Jan|GPT4All|Msty|Visual Studio Code|Zed|"
-                    r"ChatGPT|Goose|Kiro|Trae|Antigravity|Cherry Studio)\.app$")
+                    r"ChatGPT|Docker|Goose|Kiro|Trae|Antigravity|Cherry Studio)\.app$")
 NPM_RE = re.compile(r"^(@modelcontextprotocol/|@anthropic-ai/|@openai/|@google/gemini-cli|@langchain/|@ai-sdk/|"
                     r"mcp-|.*-mcp(-server)?$|ollama$|openai$|langchain$|@.+/mcp-)")
 PY_RE = re.compile(r"^(mcp|fastmcp|ollama|openai|anthropic|langchain.*|langgraph.*|llama[-_]cpp[-_]python|"
                    r"llama[-_]index.*|vllm|mlx[-_]lm|autogen.*|crewai|smolagents|aider[-_]chat|litellm|pydantic[-_]ai.*)$", re.I)
-DOCKER_RE = re.compile(r"ollama|vllm|mcp|text-generation-inference|localai|open-webui|llama", re.I)
+DOCKER_RE = re.compile(r"(^|/)(mcp|ai)/|ollama|vllm|mcp|text-generation-inference|localai|open-webui|llama|litellm|langflow|"
+                       r"flowise|dify|comfyui|anthropic|openai|huggingface|sglang|openhands|model-runner|whisper", re.I)
 
 # ----------------------------------------------------------------------------
 # Redaction helpers (never print secrets that appear in args / URLs)
@@ -480,13 +483,14 @@ def classify(procs, ports):
     return runtimes, agents, mcp
 
 
-def listener_rows(procs, ports, roles):
+def listener_rows(procs, ports, roles, docker_ports=None):
+    docker_ports = docker_ports or {}
     rows, seen = [], set()
     for pid, plist in ports.items():
         p = procs.get(pid)
         for r in plist:
             port = int(r["port"])
-            role = roles.get(pid) or KNOWN_AI_PORTS.get(port)
+            role = docker_ports.get(port) or roles.get(pid) or KNOWN_AI_PORTS.get(port)
             if not role:
                 continue
             key = (pid, port, r["address"])
@@ -556,33 +560,118 @@ def human_size(n: int) -> str:
     return str(n)
 
 
-def installed_software(osq: Osquery, homes: list[str]):
-    apps, npm, py, docker = [], [], [], []
+def npm_roots(homes: list[str]) -> list[str]:
+    """Parent dirs of global node_modules folders (osquery's npm_packages `directory` is the parent)."""
+    roots = ["/usr/local/lib", "/opt/homebrew/lib", "/usr/lib"]
+    for h in homes:
+        roots += glob.glob(f"{h}/.npm/_npx/*")  # npx cache: where `npx -y some-mcp-server` installs
+        roots += [f"{h}/.npm-global/lib", f"{h}/.hermes/node/lib", f"{h}/.local/lib", f"{h}/.bun/install/global"]
+        for pattern in (f"{h}/.nvm/versions/node/*/lib", f"{h}/.local/share/fnm/node-versions/*/installation/lib",
+                        f"{h}/.local/share/pnpm/global/*", f"{h}/.volta/tools/image/node/*/lib"):
+            roots += glob.glob(pattern)
+    return [r for r in dict.fromkeys(roots) if os.path.isdir(os.path.join(r, "node_modules"))]
+
+
+def py_env(path: str) -> str:
+    m = re.search(r"/uv/tools/([^/]+)/", path)
+    if m:
+        return f"uv tool: {m.group(1)}"
+    m = re.search(r"/([^/]+)/(?:lib|Lib)(?:64)?/python[\d.]+/site-packages", path)
+    if m and m.group(1) not in ("Versions", "usr", "local"):
+        return f"venv: {m.group(1)}"
+    if "/nix/store/" in path:
+        return "nix"
+    return "system / user"
+
+
+def nix_name_version(store_path: str) -> tuple[str, str]:
+    base = re.sub(r"^/nix/store/[a-z0-9]{32}-", "", store_path)
+    m = re.match(r"^(.*?)-(\d[\w.+-]*)$", base)
+    return (m.group(1), m.group(2)) if m else (base, "")
+
+
+def parse_nix_manifest(path: str) -> list[dict]:
+    text = read_head(path, 5_000_000)
+    rows = []
+    if path.endswith(".json"):
+        try:
+            els = json.loads(text).get("elements", {})
+        except (json.JSONDecodeError, AttributeError):
+            return []
+        items = els.items() if isinstance(els, dict) else enumerate(els)
+        for key, e in items:
+            for sp in (e.get("storePaths") or [e.get("outPath", "")]):
+                if not sp:
+                    continue
+                name, ver = nix_name_version(sp)
+                if isinstance(key, str) and key and not key.isdigit():
+                    name = key if not ver else name  # profile entry name beats store-path guess when version unknown
+                rows.append({"name": name, "version": ver, "path": sp})
+    else:  # nix-env manifest.nix
+        for m in re.finditer(r'name = "([^"]+)";', text):
+            name, ver = nix_name_version("/nix/store/" + "0" * 32 + "-" + m.group(1))
+            rows.append({"name": name, "version": ver, "path": path})
+    return rows
+
+
+def find_nix_packages(osq: "Osquery", homes: list[str], everything: bool) -> list[dict]:
+    cands = []
+    for h in homes:
+        cands += [f"{h}/.nix-profile/manifest.json", f"{h}/.nix-profile/manifest.nix",
+                  f"{h}/.local/state/nix/profiles/profile/manifest.json"]
+    cands += ["/nix/var/nix/profiles/default/manifest.json", "/nix/var/nix/profiles/default/manifest.nix"]
+    cands += glob.glob("/nix/var/nix/profiles/per-user/*/profile/manifest.json")
+    paths = ", ".join(sql_quote(c) for c in dict.fromkeys(cands))
+    present = {r["path"] for r in osq.query(f"SELECT path FROM file WHERE path IN ({paths})", "nix manifests")}
+    rows, seen = [], set()
+    for path in dict.fromkeys(cands):
+        if path in present:
+            for r in parse_nix_manifest(path):
+                if (r["name"], r["version"]) not in seen:
+                    seen.add((r["name"], r["version"]))
+                    rows.append(dict(r, profile=path))
+    if everything and shutil.which("nix-store"):  # full closure (dependencies too) needs the nix CLI
+        for h in homes:
+            profile = f"{h}/.nix-profile"
+            if os.path.exists(profile):
+                try:
+                    out = subprocess.run(["nix-store", "-q", "--requisites", profile], capture_output=True, text=True, timeout=120).stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                for sp in out.split():
+                    name, ver = nix_name_version(sp)
+                    if sp.endswith(".drv") or (name, ver) in seen:
+                        continue
+                    seen.add((name, ver))
+                    rows.append({"name": name, "version": ver, "path": sp, "profile": profile})
+    return sorted(rows, key=lambda r: r["name"].lower())
+
+
+def installed_software(osq: Osquery, homes: list[str], everything: bool = False):
+    """Returns apps, npm, python, nix. AI/MCP-related only unless `everything`."""
+    apps, npm, py = [], [], []
     if platform.system() == "Darwin":
         for r in osq.query("SELECT name, bundle_version, path FROM apps", "apps"):
-            if APP_RE.match(r["name"]):
+            if everything or APP_RE.match(r["name"]):
                 apps.append({"name": r["name"], "version": r["bundle_version"], "path": r["path"]})
-    npm_dirs = ["/usr/local/lib/node_modules", "/opt/homebrew/lib/node_modules", "/usr/lib/node_modules"]
-    npm_dirs += [f"{h}/.npm-global/lib/node_modules" for h in homes]
     seen = set()
-    for d in npm_dirs:
-        if not os.path.isdir(d):
-            continue
-        for r in osq.query(f"SELECT name, version, path FROM npm_packages WHERE directory = {sql_quote(d)}", "npm_packages"):
-            if NPM_RE.match(r["name"]) and (r["name"], r["path"]) not in seen:
+    for root in npm_roots(homes):
+        for r in osq.query(f"SELECT name, version, path FROM npm_packages WHERE directory = {sql_quote(root)}", "npm_packages"):
+            top_level = r["path"].count("/node_modules/") == 1  # skip nested dependencies of dependencies
+            if top_level and (everything or NPM_RE.match(r["name"])) and (r["name"], r["path"]) not in seen:
                 seen.add((r["name"], r["path"]))
-                npm.append({"name": r["name"], "version": r["version"], "path": r["path"]})
+                npm.append({"name": r["name"], "version": r["version"],
+                            "scope": "npx cache" if "/_npx/" in r["path"] else "global", "path": r["path"]})
     seen = set()
     for r in osq.query("SELECT name, version, path FROM python_packages", "python_packages"):
-        if PY_RE.match(r["name"]) and (r["name"], r["path"]) not in seen:
+        if (everything or PY_RE.match(r["name"])) and (r["name"], r["path"]) not in seen:
             seen.add((r["name"], r["path"]))
-            py.append({"name": r["name"], "version": r["version"], "path": r["path"]})
-    for r in osq.query("SELECT name, image, state, ports FROM docker_containers", "docker_containers"):
-        if DOCKER_RE.search(r["image"]) or DOCKER_RE.search(r["name"]):
-            docker.append({"name": r["name"], "image": r["image"], "state": r["state"], "ports": r["ports"]})
-    osq.warnings[:] = [w for w in osq.warnings if not w.startswith("docker_containers")]  # docker simply not running
-    return apps, sorted(npm, key=lambda r: r["name"]), sorted(py, key=lambda r: r["name"]), docker
-
+            py.append({"name": r["name"], "version": r["version"], "env": py_env(r["path"]), "path": r["path"]})
+    nix = find_nix_packages(osq, homes, everything)
+    if not everything:
+        nix = [r for r in nix if NPM_RE.match(r["name"]) or PY_RE.match(r["name"]) or re.search(
+            r"ollama|llama|vllm|mcp|aider|claude|codex|gemini|whisper|open-webui|lmstudio", r["name"], re.I)]
+    return apps, sorted(npm, key=lambda r: r["name"]), sorted(py, key=lambda r: r["name"].lower()), nix
 
 # ----------------------------------------------------------------------------
 # Behavioral heuristics: find custom-built MCP servers / LLM clients / agents
@@ -752,13 +841,15 @@ def probe_port(host: str, port: int) -> list[dict]:
     r = _http(host, port, "GET", "/api/tags")
     if r and r[0] == 200 and '"models"' in r[1]:
         found.append({"endpoint": "/api/tags", "type": "Ollama API", "detail": ""})
-    r = _http(host, port, "GET", "/v1/models")
-    if r and r[0] == 200 and '"data"' in r[1] and '"object"' in r[1]:
-        found.append({"endpoint": "/v1/models", "type": "OpenAI-compatible LLM API", "detail": ""})
+    for path in ("/v1/models", "/engines/v1/models"):  # second one is Docker Model Runner
+        r = _http(host, port, "GET", path)
+        if r and r[0] == 200 and '"data"' in r[1] and '"object"' in r[1]:
+            found.append({"endpoint": path, "type": "OpenAI-compatible LLM API", "detail": ""})
+            break
     return found
 
 
-def run_probes(procs: dict, ports: dict, candidates: set, everything: bool) -> list[dict]:
+def run_probes(procs: dict, ports: dict, candidates: set, everything: bool, extra_ports: set = frozenset()) -> list[dict]:
     me = os.geteuid() if hasattr(os, "geteuid") else -1
     seen, rows = set(), []
     for pid, plist in ports.items():
@@ -767,11 +858,12 @@ def run_probes(procs: dict, ports: dict, candidates: set, everything: bool) -> l
             continue
         if me != 0 and str(p["uid"]) != str(me):
             continue  # only probe listeners owned by the current user
-        if not (everything or pid in candidates or is_interpreter(p)):
+        docker_owned = p["name"].startswith("com.docker")
+        if not (everything or pid in candidates or is_interpreter(p) or docker_owned):
             continue
         for r in plist:
             addr, port = r["address"], int(r["port"])
-            if str(r["protocol"]) != "6" or port in seen:
+            if str(r["protocol"]) != "6" or port in seen or (docker_owned and not everything and port not in extra_ports):
                 continue
             host = "::1" if addr == "::1" else "127.0.0.1" if addr in ("0.0.0.0", "::", "*", "") or addr.startswith("127.") else None
             if not host:
@@ -782,10 +874,103 @@ def run_probes(procs: dict, ports: dict, candidates: set, everything: bool) -> l
     return sorted(rows, key=lambda r: r["port"])
 
 
-def run_scan(osq: Osquery, deep: bool = False, probe: bool = False, probe_all: bool = False, use_dns: bool = True) -> dict:
+# ----------------------------------------------------------------------------
+# Docker / Docker Desktop (containers run in a VM, so host process tables can't see them)
+# ----------------------------------------------------------------------------
+
+def _env_keys(text: str) -> list[str]:
+    return sorted(set(re.findall(r'(?:^|[\[",\s])([A-Za-z_][A-Za-z0-9_]*)=', text or "")))  # names only; values dropped
+
+
+def find_docker(osq: "Osquery", everything: bool):
+    sockets = ["/var/run/docker.sock"] + glob.glob("/Users/*/.docker/run/docker.sock") + glob.glob("/home/*/.docker/desktop/docker.sock")
+    if not any(os.path.exists(x) for x in sockets):
+        return [], [], {}
+    ports = defaultdict(list)
+    for r in osq.query("SELECT id, type, port, host_ip, host_port FROM docker_container_ports", "docker_container_ports"):
+        ports[r["id"]].append(r)
+    containers, port_map = [], {}
+    for r in osq.query("SELECT id, name, image, command, state, status, env_variables FROM docker_containers", "docker_containers"):
+        why = []
+        if DOCKER_RE.search(r["image"]):
+            why.append(f"image: {r['image'].split('@')[0]}")
+        if re.search(r"\bmcp\b|mcp[-_]|fastmcp|modelcontextprotocol", r["command"] or "", re.I):
+            why.append("command mentions MCP")
+        for key in _env_keys(r.get("env_variables", "")):
+            if ENV_RE.match(key):
+                why.append(f"env: {key}")
+                break
+        plist = []
+        for pr in ports.get(r["id"], []):
+            host = pr["host_port"]
+            if str(host) not in ("", "0"):
+                plist.append(f"{pr['host_ip'] or '*'}:{host}->{pr['port']}/{pr['type']}")
+                if int(host) in KNOWN_AI_PORTS or int(pr["port"]) in KNOWN_AI_PORTS:
+                    why.append(f"AI port {pr['port']}")
+        if why or everything:
+            row = {"name": r["name"].lstrip("/"), "image": r["image"].split("@")[0], "state": r["state"], "ports": ", ".join(plist),
+                   "why": "; ".join(dict.fromkeys(why)), "host_ports": [int(pr["host_port"]) for pr in ports.get(r["id"], [])
+                                                                       if str(pr["host_port"]) not in ("", "0") and pr["type"] == "tcp"]}
+            containers.append(row)
+            for hp in row["host_ports"]:
+                port_map[hp] = f"Docker: {row['name']} ({row['image']})"
+    images = []
+    for r in osq.query("SELECT id, tags FROM docker_images", "docker_images"):
+        if everything or DOCKER_RE.search(r["tags"] or ""):
+            images.append({"tags": r["tags"], "size": human_size(int(r.get("size_bytes") or 0)) if r.get("size_bytes") else "",
+                           "id": r["id"][:12]})
+    return containers, images, port_map
+
+
+def find_docker_desktop(osq: "Osquery", homes: list[str]):
+    """Docker Desktop features that live in files: MCP Toolkit profiles and Model Runner models."""
+    rows, models, notes = [], [], []
+    want = {}
+    for h in homes:
+        want[f"{h}/.docker/mcp/mcp-toolkit.db"] = "db"
+        want[f"{h}/.docker/mcp/registry.yaml"] = "registry"
+        want[f"{h}/.docker/models/models.json"] = "models"
+    paths = ", ".join(sql_quote(x) for x in want)
+    for r in osq.query(f"SELECT path FROM file WHERE path IN ({paths})", "docker desktop files"):
+        kind = want.get(r["path"])
+        if kind == "db":
+            try:  # read-only; the `secrets` column is never selected
+                con = sqlite3.connect(f"file:{r['path']}?mode=ro", uri=True, timeout=2)
+                for pid_, pname, servers in con.execute("SELECT id, name, servers FROM working_set"):
+                    for sv in json.loads(servers or "[]"):
+                        snap = (sv.get("snapshot") or {}).get("server") or {}
+                        image = (sv.get("image") or snap.get("image") or "").split("@")[0]
+                        remote = sv.get("endpoint") or (snap.get("remote") or {}).get("url") or ""
+                        rows.append({"client": f"Docker MCP Toolkit ({pname})", "server": snap.get("name") or image or "?",
+                                     "transport": "http/sse" if remote else "docker (stdio)",
+                                     "target": sanitize_url(remote) if remote else image, "env_keys": "", "disabled": "",
+                                     "scope": "", "file": r["path"]})
+                con.close()
+            except (sqlite3.Error, ValueError) as exc:
+                notes.append(f"{r['path']}: could not read MCP Toolkit profiles ({exc.__class__.__name__})")
+        elif kind == "registry":
+            for name, cfg in parse_yaml_servers(read_head(r["path"]), "registry").items():
+                rows.append({"client": "Docker MCP Toolkit (registry)", "server": name, "transport": "docker (stdio)",
+                             "target": str((cfg or {}).get("ref") or "catalog image"), "env_keys": "", "disabled": "",
+                             "scope": "", "file": r["path"]})
+        elif kind == "models":
+            try:
+                for m in json.loads(read_head(r["path"])).get("models", []):
+                    for tag in m.get("tags") or [m.get("id", "?")[:19]]:
+                        models.append({"source": "Docker Model Runner", "model": tag.replace("docker.io/", ""), "size": "",
+                                       "path": r["path"]})
+            except json.JSONDecodeError:
+                notes.append(f"{r['path']}: could not parse")
+    return rows, models, notes
+
+
+def run_scan(osq: Osquery, deep: bool = False, probe: bool = False, probe_all: bool = False, use_dns: bool = True,
+             all_packages: bool = False) -> dict:
     homes = home_dirs(osq)
     procs, ports = scan_processes(osq)
     runtimes, agents, mcp_running = classify(procs, ports)
+    docker, docker_images, docker_ports = find_docker(osq, all_packages)
+    toolkit_rows, dd_models, dd_notes = find_docker_desktop(osq, homes)
     known = set(runtimes) | set(agents) | {q for m in mcp_running if m["evidence"] == "cmdline" for q in m["pids"]}
     llm_ports = set(KNOWN_AI_PORTS) | {int(x["port"]) for pid in runtimes for x in ports.get(pid, [])}
     heur = find_heuristics(osq, procs, known, llm_ports, use_dns)
@@ -804,44 +989,62 @@ def run_scan(osq: Osquery, deep: bool = False, probe: bool = False, probe_all: b
                 m["evidence"] = "child of host (unverified)"
         refined.append(m)
     mcp_running = refined
-    probes = run_probes(procs, ports, known | {h["pid"] for h in heur}, probe_all) if (probe or probe_all) else []
+    probes = run_probes(procs, ports, known | {h["pid"] for h in heur}, probe_all, set(docker_ports) | set(KNOWN_AI_PORTS)) \
+        if (probe or probe_all) else []
+    for pr_ in probes:  # tie confirmed endpoints back to the container that publishes them
+        for c in docker:
+            if pr_["port"] in c["host_ports"]:
+                c["why"] = "; ".join(filter(None, [c["why"], f"probe: {pr_['type']}"]))
 
     roles = {pid: lbl for pid, lbl in runtimes.items()}
     roles.update({pid: f"{lbl} (agent)" for pid, lbl in agents.items()})
     roles.update({m["pid"]: "MCP server" for m in mcp_running})
     roles.update({h["pid"]: h["role"] for h in heur})
+    for pid, plist in ports.items():  # docker-published ports are owned by Docker Desktop's backend, not the container
+        if procs.get(pid, {}).get("name", "").startswith(("com.docker", "vpnkit", "docker")) and any(int(x["port"]) in docker_ports for x in plist):
+            roles.setdefault(pid, "Docker published port")
 
     runtime_rows = []
     for pid, label in runtimes.items():
         listening = sorted({f"{bind_scope(x['address'])}:{x['port']}" for x in ports.get(pid, [])})
         runtime_rows.append({"runtime": label, "pid": pid, "name": procs[pid]["name"], "listen": ", ".join(listening),
                              "command": redact_text(procs[pid]["cmdline"] or procs[pid]["path"])})
+    seen_rt = {r["pid"] for r in runtime_rows}
+    for pid, plist in ports.items():  # runtimes that only show up by port (e.g. Docker Model Runner, Ollama in Docker)
+        for x in plist:
+            label = KNOWN_AI_PORTS.get(int(x["port"]))
+            if label and pid not in runtimes and (pid, x["port"]) not in seen_rt:
+                seen_rt.add((pid, x["port"]))
+                pr = procs.get(pid, {})
+                runtime_rows.append({"runtime": f"{label} (by port)", "pid": pid, "name": pr.get("name", "?"),
+                                     "listen": f"{bind_scope(x['address'])}:{x['port']}", "command": redact_text(pr.get("cmdline", ""))})
     agent_rows = []
     for pid, label in agents.items():
         agent_rows.append({"agent": label, "pid": pid, "name": procs[pid]["name"],
                            "command": redact_text(procs[pid]["cmdline"] or procs[pid]["path"])})
 
-    configured, errors = [], []
+    configured, errors = [], list(dd_notes)
     for client, path in find_config_files(osq, homes, deep):
         rows, err = parse_config_file(client, path)
         configured += rows
         if err:
             errors.append(err)
-    apps, npm, py, docker = installed_software(osq, homes)
+    configured += toolkit_rows
+    apps, npm, py, nix = installed_software(osq, homes, all_packages)
 
     return {
         "host": {"hostname": platform.node(), "os": f"{platform.system()} {platform.release()}", "user": getpass.getuser(),
                  "osquery": osq.version(), "time": time.strftime("%Y-%m-%d %H:%M:%S"), "root": os.geteuid() == 0 if hasattr(os, "geteuid") else False},
         "runtimes": sorted(runtime_rows, key=lambda r: (r["runtime"], r["pid"])),
-        "models": find_models(osq, homes),
+        "models": find_models(osq, homes) + dd_models,
         "agents": sorted(agent_rows, key=lambda r: (r["agent"], r["pid"])),
         "mcp_running": mcp_running,
         "heuristics": heur,
         "probes": probes,
         "probe_ran": bool(probe or probe_all),
         "mcp_configured": sorted(configured, key=lambda r: (r["client"], r["server"])),
-        "listeners": listener_rows(procs, ports, roles),
-        "apps": apps, "npm": npm, "python": py, "docker": docker,
+        "listeners": listener_rows(procs, ports, roles, docker_ports),
+        "apps": apps, "npm": npm, "python": py, "nix": nix, "docker": docker, "docker_images": docker_images, "all_packages": all_packages,
         "warnings": osq.warnings + errors,
     }
 
@@ -903,6 +1106,8 @@ def render(result: dict, st: Style, term_width: int) -> str:
     out.append(f"  Agents / agent hosts       : {len(result['agents'])}")
     out.append(f"  MCP servers running        : {len(result['mcp_running'])}  (stdio: {stdio}, HTTP/SSE: {http})")
     out.append(f"  MCP servers configured     : {len(result['mcp_configured'])}")
+    out.append(f"  Packages (npm/pip/nix)     : {len(result['npm'])} / {len(result['python'])} / {len(result['nix'])}"
+               + ("" if result["all_packages"] else "  (AI-related only)"))
     out.append(f"  Custom / unrecognized      : {len(result['heuristics'])}  (behavioral heuristics)")
     if result["probe_ran"]:
         out.append(f"  Endpoints confirmed (probe): {len(result['probes'])}")
@@ -941,11 +1146,18 @@ def render(result: dict, st: Style, term_width: int) -> str:
     section("AI-related listening ports", result["listeners"],
             [("port", "PORT", 6), ("bind", "BIND", 15), ("role", "ROLE", 26), ("pid", "PID", 7), ("process", "PROCESS", 16),
              ("command", "COMMAND", 120)])
-    section("Installed AI apps", result["apps"], [("name", "APP", 28), ("version", "VERSION", 14), ("path", "PATH", 120)])
-    section("npm packages (AI / MCP)", result["npm"], [("name", "PACKAGE", 40), ("version", "VERSION", 14), ("path", "PATH", 120)])
-    section("Python packages (AI / MCP)", result["python"], [("name", "PACKAGE", 30), ("version", "VERSION", 14), ("path", "PATH", 120)])
-    section("Docker containers (AI / MCP)", result["docker"],
-            [("name", "NAME", 28), ("image", "IMAGE", 40), ("state", "STATE", 10), ("ports", "PORTS", 60)])
+    scope = "all" if result["all_packages"] else "AI / MCP only; use --all-packages for everything"
+    section("Installed apps" if result["all_packages"] else "Installed AI apps", result["apps"], [("name", "APP", 28), ("version", "VERSION", 14), ("path", "PATH", 120)])
+    section(f"npm packages ({scope})", result["npm"], [("name", "PACKAGE", 40), ("version", "VERSION", 14), ("scope", "SCOPE", 10), ("path", "PATH", 120)])
+    section(f"Python packages / pip ({scope})", result["python"],
+            [("name", "PACKAGE", 30), ("version", "VERSION", 14), ("env", "ENVIRONMENT", 24), ("path", "PATH", 120)])
+    section(f"Nix packages ({scope})", result["nix"], [("name", "PACKAGE", 34), ("version", "VERSION", 14), ("path", "STORE PATH", 120)],
+            "(profile manifests; with --all-packages also the full closure when `nix-store` exists)")
+    section("Docker containers, running" + ("" if result["all_packages"] else " (AI / MCP related)"), result["docker"],
+            [("name", "NAME", 26), ("image", "IMAGE", 38), ("state", "STATE", 9), ("ports", "PUBLISHED PORTS", 34), ("why", "WHY", 70)],
+            "(containers live in Docker's VM; read through the Docker socket)")
+    section("Docker images" + ("" if result["all_packages"] else " (AI / MCP related)"), result["docker_images"],
+            [("tags", "TAGS", 60), ("id", "ID", 12), ("size", "SIZE", 10)])
     if result["warnings"]:
         out.append("")
         out.append(st.bold("Notes / warnings"))
@@ -966,6 +1178,8 @@ def main(argv=None) -> int:
                     help="actively probe your own loopback listeners (interpreter-owned or already suspected) for MCP / LLM APIs")
     ap.add_argument("--probe-all", action="store_true", help="like --probe, but probe every TCP listener owned by you")
     ap.add_argument("--no-dns", action="store_true", help="do not resolve LLM API hostnames (disables the API-egress signal)")
+    ap.add_argument("--all-packages", action="store_true",
+                    help="list every npm / pip / nix package (and every app, container) instead of only AI / MCP related ones")
     ap.add_argument("--osqueryi", help="path to osqueryi if it is not on PATH")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     ap.add_argument("--version", action="version", version=__version__)
@@ -977,7 +1191,7 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
 
-    result = run_scan(Osquery(binary), deep=args.deep, probe=args.probe, probe_all=args.probe_all, use_dns=not args.no_dns)
+    result = run_scan(Osquery(binary), deep=args.deep, probe=args.probe, probe_all=args.probe_all, use_dns=not args.no_dns, all_packages=args.all_packages)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
