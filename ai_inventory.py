@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import http.client
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -86,6 +89,8 @@ AGENT_RULES = [
         or (p["name"] == "code" and p["path"].startswith("/usr"))),
     ("Codex CLI", lambda p: p["name"] == "codex" or "@openai/codex" in p["hay"]),
     ("Gemini CLI", lambda p: p["name"] == "gemini" or "@google/gemini-cli" in p["hay"]),
+    ("Hermes Agent", lambda p: (p["name"] in ("Hermes", "hermes") and "helper" not in _lower(p))
+        or re.search(r"hermes_cli|hermes-agent/venv", p["cmdline"])),
     ("Aider", lambda p: p["name"] == "aider" or re.search(r"(^|[/\s])aider(\s|$)", p["cmdline"])),
     ("Goose", lambda p: p["name"].lower() == "goose"),
     ("OpenCode", lambda p: p["name"].lower() == "opencode" or "opencode-ai" in p["hay"]),
@@ -106,6 +111,7 @@ CONFIG_FILES = [
     ("Gemini CLI", ".gemini/settings.json"),
     ("Zed", ".config/zed/settings.json"),
     ("Cline", "Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"),
+    ("Hermes Agent", ".hermes/config.yaml"),
     ("Goose", ".config/goose/config.yaml"),
 ]
 PROJECT_CONFIGS = [("Project (.mcp.json)", ".mcp.json"), ("Project (Cursor)", ".cursor/mcp.json"),
@@ -119,6 +125,7 @@ MODEL_LOCATIONS = [
     ("GPT4All", ".local/share/nomic.ai/GPT4All/%"),
     ("Jan", "Library/Application Support/Jan/data/models/%%"),
     ("Jan", "jan/models/%%"),
+    ("Hermes", ".hermes/models/%%"),
 ]
 MIN_MODEL_BYTES = 100 * 1000 * 1000
 
@@ -218,8 +225,69 @@ def _strip_jsonc(text: str) -> str:
     return re.sub(r",(\s*[}\]])", r"\1", text)
 
 
+def _yaml_scalar(v: str):
+    v = v.strip()
+    if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+        return v[1:-1]
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    return None if v.lower() in ("", "null", "~") else v
+
+
+def parse_yaml_servers(text: str, key: str = "mcp_servers") -> dict:
+    """Tiny indentation-based reader for one top-level `mcp_servers:` block (no PyYAML needed)."""
+    lines = text.splitlines()
+    start = next((i + 1 for i, ln in enumerate(lines) if re.match(rf"^{key}\s*:\s*(#.*)?$", ln)), None)
+    if start is None:
+        return {}
+    servers, cur, name_indent, field_indent, sub = {}, None, None, None, None
+    for ln in lines[start:]:
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        indent, body = len(ln) - len(ln.lstrip()), ln.strip()
+        if indent == 0:
+            break
+        name_indent = indent if name_indent is None else name_indent
+        if indent == name_indent:
+            m = re.match(r"^([^:#]+):\s*(.*)$", body)
+            if m:
+                cur, field_indent, sub = m.group(1).strip().strip("'\""), None, None
+                servers[cur] = {}
+            continue
+        if cur is None:
+            continue
+        field_indent = indent if field_indent is None else field_indent
+        if indent == field_indent and not body.startswith("- "):
+            m = re.match(r"^([\w.-]+):\s*(.*)$", body)
+            if not m:
+                continue
+            k, v = m.group(1), re.split(r"\s+#", m.group(2))[0].strip()
+            sub = k if v == "" else None
+            if v.startswith("["):
+                try:
+                    servers[cur][k] = json.loads(v)
+                except json.JSONDecodeError:
+                    servers[cur][k] = [_yaml_scalar(x) for x in v.strip("[]").split(",") if x.strip()]
+            elif v:
+                servers[cur][k] = _yaml_scalar(v)
+        elif sub:  # nested list item or mapping (args, env, headers)
+            if body.startswith("- "):
+                if not isinstance(servers[cur].get(sub), list):
+                    servers[cur][sub] = []
+                servers[cur][sub].append(_yaml_scalar(body[2:]))
+            else:
+                m = re.match(r"^([^:#]+):\s*(.*)$", body)
+                if m:
+                    if not isinstance(servers[cur].get(sub), dict):
+                        servers[cur][sub] = {}
+                    servers[cur][sub][m.group(1).strip()] = "***"  # values are never kept
+    return servers
+
+
 def load_config(path: str):
     text = Path(path).read_text(errors="replace")
+    if path.endswith((".yaml", ".yml")):
+        return {"mcp_servers": parse_yaml_servers(text)}
     if path.endswith(".toml"):
         return tomllib.loads(text) if tomllib else None
     try:
@@ -268,7 +336,7 @@ def describe_server(name: str, cfg) -> dict:
 
 
 def parse_config_file(client: str, path: str) -> tuple[list[dict], str | None]:
-    if path.endswith((".yaml", ".yml")):
+    if "goose" in path.lower():
         return [{"client": client, "server": "(yaml - not parsed)", "transport": "?", "target": "",
                  "env_keys": "", "disabled": "", "scope": "", "file": path}], None
     try:
@@ -317,7 +385,7 @@ def match_first(rules, proc):
 
 
 def scan_processes(osq: Osquery):
-    rows = osq.query("SELECT pid, parent, name, path, cmdline, uid FROM processes", "processes")
+    rows = osq.query("SELECT pid, parent, name, path, cmdline, uid, cwd FROM processes", "processes")
     me = os.getpid()
     procs = {}
     for r in rows:
@@ -336,8 +404,8 @@ def scan_processes(osq: Osquery):
 def classify(procs, ports):
     runtimes, agents = {}, {}
     for pid, p in procs.items():
-        if "helper" in p["name"].lower():
-            continue
+        if "helper" in p["name"].lower() or p["name"].lower() in SHELLS:
+            continue  # a shell whose command line merely mentions a tool is not that tool
         label = match_first(RUNTIME_RULES, p)
         if label:
             runtimes[pid] = label
@@ -516,14 +584,232 @@ def installed_software(osq: Osquery, homes: list[str]):
     return apps, sorted(npm, key=lambda r: r["name"]), sorted(py, key=lambda r: r["name"]), docker
 
 
-def run_scan(osq: Osquery, deep: bool = False) -> dict:
+# ----------------------------------------------------------------------------
+# Behavioral heuristics: find custom-built MCP servers / LLM clients / agents
+# ----------------------------------------------------------------------------
+
+AI_DOMAINS = [
+    "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com", "api.mistral.ai", "api.groq.com",
+    "api.together.xyz", "api.cohere.com", "api.cohere.ai", "openrouter.ai", "api.x.ai", "api.deepseek.com",
+    "api.perplexity.ai", "router.huggingface.co", "api-inference.huggingface.co", "api.fireworks.ai",
+    "api.replicate.com", "api.cerebras.ai", "integrate.api.nvidia.com",
+]
+ENV_RE = re.compile(r"^(ANTHROPIC|OPENAI|AZURE_OPENAI|GEMINI|GOOGLE_API|GOOGLE_GENAI|MISTRAL|GROQ|TOGETHER|COHERE|OPENROUTER|"
+                    r"XAI|DEEPSEEK|PERPLEXITY|HF|HUGGINGFACE|HUGGING_FACE|REPLICATE|FIREWORKS|OLLAMA|LLM|MCP)(_|$)")
+MCP_SRC_RE = re.compile(r"FastMCP\(|from mcp\.server|import mcp\.server|mcp\.server\.|StdioServerTransport|"
+                        r"StreamableHTTPServerTransport|SSEServerTransport|@modelcontextprotocol/sdk|McpServer\(|mcp\.run\(|"
+                        r"mcp-go|rmcp::|\"method\"\s*:\s*\"tools/list\"|tools/call")
+LLM_SRC_RE = re.compile(r"(import|from)\s+(anthropic|openai|ollama|litellm|google\.generativeai|google\.genai|langchain\w*|llama_index)\b|"
+                        r"@anthropic-ai/sdk|from ['\"]openai['\"]|require\(['\"]openai['\"]\)|messages\.create\(|"
+                        r"chat\.completions|api\.anthropic\.com|api\.openai\.com|localhost:11434|/v1/chat/completions")
+_DEP_MCP = r"mcp|fastmcp|@modelcontextprotocol/sdk"
+_DEP_LLM = (r"anthropic|openai|ollama|litellm|langchain[\w-]*|llama[-_]index[\w-]*|google-genai|google-generativeai|"
+            r"pydantic[-_]ai[\w-]*|crewai|autogen[\w-]*|vllm|llama[-_]cpp[-_]python|@anthropic-ai/sdk|@ai-sdk/[\w-]+")
+DEP_MCP_RE = re.compile(rf"(?m)(^|[\"'\s])({_DEP_MCP})([\"']?\s*([:=<>~!\[,;]|$))")
+DEP_LLM_RE = re.compile(rf"(?m)(^|[\"'\s])({_DEP_LLM})([\"']?\s*([:=<>~!\[,;]|$))")
+MANIFESTS = ("requirements.txt", "pyproject.toml", "package.json", "uv.lock", "Pipfile", "go.mod", "Cargo.toml")
+SCRIPT_EXT = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx")
+_TEXT_CACHE: dict = {}
+
+
+def read_head(path: str, limit: int = 200_000) -> str:
+    if path not in _TEXT_CACHE:
+        try:
+            with open(path, "rb") as fh:
+                _TEXT_CACHE[path] = fh.read(limit).decode("utf-8", "replace")
+        except OSError:
+            _TEXT_CACHE[path] = ""
+    return _TEXT_CACHE[path]
+
+
+def script_of(p: dict):
+    try:
+        toks = shlex.split(p["cmdline"])
+    except ValueError:
+        toks = p["cmdline"].split()
+    for t in toks[1:]:
+        if t.endswith(SCRIPT_EXT):
+            f = t if os.path.isabs(t) else os.path.join(p.get("cwd") or "", t)
+            if os.path.isfile(f):
+                return f
+    return None
+
+
+def is_interpreter(p: dict) -> bool:
+    n = p["name"].lower()
+    return n in INTERPRETERS or n.startswith(("python", "node"))
+
+
+def resolve_ai_ips() -> dict:
+    ips = {}
+    for d in AI_DOMAINS:
+        try:
+            for info in socket.getaddrinfo(d, 443, type=socket.SOCK_STREAM):
+                ips[info[4][0]] = d
+        except OSError:
+            continue
+    return ips
+
+
+def find_heuristics(osq: "Osquery", procs: dict, known: set, llm_ports: set, use_dns: bool) -> list[dict]:
+    sig = defaultdict(list)  # pid -> [(strength, role, text)]
+
+    # 1. source + dependency fingerprints for interpreter processes (catches custom MCP servers / agents)
+    for pid, p in procs.items():
+        if not is_interpreter(p):
+            continue
+        script = script_of(p)
+        if script:
+            text = read_head(script)
+            if MCP_SRC_RE.search(text):
+                sig[pid].append(("strong", "mcp", f"source: MCP server code ({os.path.basename(script)})"))
+            if LLM_SRC_RE.search(text):
+                sig[pid].append(("strong", "llm", f"source: LLM SDK/API use ({os.path.basename(script)})"))
+        cwd = p.get("cwd") or ""
+        if cwd and cwd not in ("/", str(Path.home())):
+            for m in MANIFESTS:
+                text = read_head(os.path.join(cwd, m))
+                if not text:
+                    continue
+                found = {x.group(2) for x in DEP_MCP_RE.finditer(text)}
+                if found:
+                    sig[pid].append(("strong", "mcp", f"deps ({m}): {','.join(sorted(found))}"))
+                found = {x.group(2) for x in DEP_LLM_RE.finditer(text)}
+                if found:
+                    sig[pid].append(("strong", "llm", f"deps ({m}): {','.join(sorted(found)[:3])}"))
+
+    # 2. who talks to a local LLM server or to a hosted LLM API
+    ips = resolve_ai_ips() if use_dns else {}
+    for r in osq.query("SELECT pid, remote_address, remote_port FROM process_open_sockets WHERE remote_port != 0", "process_open_sockets"):
+        pid, addr, port = int(r["pid"]), r["remote_address"], int(r["remote_port"])
+        if addr in ("127.0.0.1", "::1") and port in llm_ports:
+            sig[pid].append(("strong", "llm", f"connects to local LLM port :{port}"))
+        elif port == 443 and addr in ips:
+            sig[pid].append(("strong", "llm", f"connects to {ips[addr]}"))
+
+    # 3. env var NAMES only (values are never selected)
+    envs = defaultdict(set)
+    for r in osq.query("SELECT pid, key FROM process_envs WHERE key LIKE '%API_KEY' OR key LIKE 'OLLAMA_%' OR key LIKE 'OPENAI_%' "
+                       "OR key LIKE 'ANTHROPIC_%' OR key LIKE 'MCP_%' OR key LIKE 'LLM_%' OR key LIKE 'GEMINI_%' OR key LIKE 'HF_%'",
+                       "process_envs"):
+        if ENV_RE.match(r["key"]):
+            envs[int(r["pid"])].add(r["key"])
+    for pid, keys in envs.items():
+        sig[pid].append(("weak", "llm", "env: " + ",".join(sorted(keys)[:3])))
+
+    rows = []
+    for pid, items in sig.items():
+        p = procs.get(pid)
+        if not p or pid in known or "helper" in p["name"].lower() or p["name"].lower() in SHELLS:
+            continue
+        strong = {text.split(":")[0].split(" (")[0] for st_, _, text in items if st_ == "strong"}
+        if not strong and not is_interpreter(p):
+            continue  # env vars alone on a compiled binary are too noisy
+        role = "MCP server (custom)" if any(r == "mcp" for _, r, _ in items) else "LLM client / agent (custom)"
+        conf = "high" if len(strong) >= 2 else "medium" if strong else "low"
+        rows.append({"confidence": conf, "role": role, "pid": pid, "name": p["name"],
+                     "signals": "; ".join(dict.fromkeys(t for _, _, t in items)),
+                     "command": redact_text(p["cmdline"] or p["path"])})
+    order = {"high": 0, "medium": 1, "low": 2}
+    rows.sort(key=lambda r: (order[r["confidence"]], r["role"], r["pid"]))
+    return rows
+
+
+# ----------------------------------------------------------------------------
+# Active probe (opt-in): ask local listeners whether they speak MCP / an LLM API
+# ----------------------------------------------------------------------------
+
+_INIT = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "ai-inventory-probe", "version": __version__}}})
+
+
+def _http(host, port, method, path, body=None, headers=None, timeout=1.5):
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, resp.read1(4096).decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+
+def probe_port(host: str, port: int) -> list[dict]:
+    found = []
+    for path in ("/mcp", "/", "/api/mcp", "/mcp/"):
+        r = _http(host, port, "POST", path, _INIT, {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        if r is None:
+            return found  # nothing speaking HTTP here
+        if '"jsonrpc"' in r[1]:
+            name = re.search(r'"serverInfo"\s*:\s*\{[^}]*?"name"\s*:\s*"([^"]+)"', r[1])
+            kind = "MCP server (streamable HTTP)" if "serverInfo" in r[1] else "JSON-RPC endpoint (MCP-like, verify)"
+            found.append({"endpoint": path, "type": kind, "detail": name.group(1) if name else ""})
+            break
+    r = _http(host, port, "GET", "/sse", None, {"Accept": "text/event-stream"})
+    if r and "event: endpoint" in r[1]:
+        found.append({"endpoint": "/sse", "type": "MCP server (legacy SSE)", "detail": ""})
+    r = _http(host, port, "GET", "/api/tags")
+    if r and r[0] == 200 and '"models"' in r[1]:
+        found.append({"endpoint": "/api/tags", "type": "Ollama API", "detail": ""})
+    r = _http(host, port, "GET", "/v1/models")
+    if r and r[0] == 200 and '"data"' in r[1] and '"object"' in r[1]:
+        found.append({"endpoint": "/v1/models", "type": "OpenAI-compatible LLM API", "detail": ""})
+    return found
+
+
+def run_probes(procs: dict, ports: dict, candidates: set, everything: bool) -> list[dict]:
+    me = os.geteuid() if hasattr(os, "geteuid") else -1
+    seen, rows = set(), []
+    for pid, plist in ports.items():
+        p = procs.get(pid)
+        if not p:
+            continue
+        if me != 0 and str(p["uid"]) != str(me):
+            continue  # only probe listeners owned by the current user
+        if not (everything or pid in candidates or is_interpreter(p)):
+            continue
+        for r in plist:
+            addr, port = r["address"], int(r["port"])
+            if str(r["protocol"]) != "6" or port in seen:
+                continue
+            host = "::1" if addr == "::1" else "127.0.0.1" if addr in ("0.0.0.0", "::", "*", "") or addr.startswith("127.") else None
+            if not host:
+                continue
+            seen.add(port)
+            for f in probe_port(host, port):
+                rows.append(dict(f, port=port, pid=pid, process=p["name"], bind=bind_scope(addr)))
+    return sorted(rows, key=lambda r: r["port"])
+
+
+def run_scan(osq: Osquery, deep: bool = False, probe: bool = False, probe_all: bool = False, use_dns: bool = True) -> dict:
     homes = home_dirs(osq)
     procs, ports = scan_processes(osq)
     runtimes, agents, mcp_running = classify(procs, ports)
+    known = set(runtimes) | set(agents) | {q for m in mcp_running if m["evidence"] == "cmdline" for q in m["pids"]}
+    llm_ports = set(KNOWN_AI_PORTS) | {int(x["port"]) for pid in runtimes for x in ports.get(pid, [])}
+    heur = find_heuristics(osq, procs, known, llm_ports, use_dns)
+    # Refine "child of an agent host" candidates with what the heuristics learned about them
+    by_pid = {h["pid"]: h for h in heur}
+    refined = []
+    for m in mcp_running:
+        if m["evidence"] != "cmdline":
+            hit = [by_pid[q] for q in m["pids"] if q in by_pid]
+            if any(h["role"].startswith("MCP") for h in hit):
+                m["evidence"] = "child of host + MCP source/deps"
+                heur = [h for h in heur if h["pid"] not in m["pids"]]
+            elif hit:
+                continue  # an LLM client / agent, not an MCP server: reported under heuristics
+            else:
+                m["evidence"] = "child of host (unverified)"
+        refined.append(m)
+    mcp_running = refined
+    probes = run_probes(procs, ports, known | {h["pid"] for h in heur}, probe_all) if (probe or probe_all) else []
 
     roles = {pid: lbl for pid, lbl in runtimes.items()}
     roles.update({pid: f"{lbl} (agent)" for pid, lbl in agents.items()})
     roles.update({m["pid"]: "MCP server" for m in mcp_running})
+    roles.update({h["pid"]: h["role"] for h in heur})
 
     runtime_rows = []
     for pid, label in runtimes.items():
@@ -550,6 +836,9 @@ def run_scan(osq: Osquery, deep: bool = False) -> dict:
         "models": find_models(osq, homes),
         "agents": sorted(agent_rows, key=lambda r: (r["agent"], r["pid"])),
         "mcp_running": mcp_running,
+        "heuristics": heur,
+        "probes": probes,
+        "probe_ran": bool(probe or probe_all),
         "mcp_configured": sorted(configured, key=lambda r: (r["client"], r["server"])),
         "listeners": listener_rows(procs, ports, roles),
         "apps": apps, "npm": npm, "python": py, "docker": docker,
@@ -614,6 +903,9 @@ def render(result: dict, st: Style, term_width: int) -> str:
     out.append(f"  Agents / agent hosts       : {len(result['agents'])}")
     out.append(f"  MCP servers running        : {len(result['mcp_running'])}  (stdio: {stdio}, HTTP/SSE: {http})")
     out.append(f"  MCP servers configured     : {len(result['mcp_configured'])}")
+    out.append(f"  Custom / unrecognized      : {len(result['heuristics'])}  (behavioral heuristics)")
+    if result["probe_ran"]:
+        out.append(f"  Endpoints confirmed (probe): {len(result['probes'])}")
     exposed = [x for x in result["listeners"] if x["bind"] == "ALL INTERFACES"]
     out.append(f"  AI listeners               : {len(result['listeners'])}  ({len(exposed)} on all interfaces)")
 
@@ -633,6 +925,15 @@ def render(result: dict, st: Style, term_width: int) -> str:
             [("kind", "TRANSPORT", 34), ("pid", "PID", 7), ("count", "#", 3), ("host", "AGENT HOST", 18), ("listen", "LISTENING", 26),
              ("evidence", "EVIDENCE", 20), ("command", "COMMAND", 120)],
             "(stdio servers have no port: detected by command line / parent process)")
+    section("Custom / unrecognized AI processes (behavioral heuristics)", result["heuristics"],
+            [("confidence", "CONF", 6), ("role", "LIKELY ROLE", 28), ("pid", "PID", 7), ("name", "PROCESS", 14),
+             ("signals", "SIGNALS", 70), ("command", "COMMAND", 120)],
+            "(no name matching: source code, dependencies, connections, env var names)")
+    if result["probe_ran"]:
+        section("Probe results (confirmed endpoints)", result["probes"],
+                [("port", "PORT", 6), ("bind", "BIND", 15), ("type", "TYPE", 36), ("endpoint", "PATH", 12),
+                 ("detail", "SERVER NAME", 20), ("pid", "PID", 7), ("process", "PROCESS", 16)],
+                "(sent an MCP `initialize` / GET /v1/models to your own loopback listeners)")
     section("MCP servers (configured)", result["mcp_configured"],
             [("client", "CLIENT", 18), ("server", "SERVER", 24), ("transport", "TRANSPORT", 10), ("disabled", "OFF", 3),
              ("env_keys", "ENV KEYS", 24), ("target", "COMMAND / URL", 120)],
@@ -661,6 +962,10 @@ def main(argv=None) -> int:
     ap.add_argument("--json", action="store_true", help="print machine-readable JSON instead of tables")
     ap.add_argument("--deep", action="store_true",
                     help="also look for project-level .mcp.json / .cursor / .vscode configs up to 3 folders below each home dir (slower)")
+    ap.add_argument("--probe", action="store_true",
+                    help="actively probe your own loopback listeners (interpreter-owned or already suspected) for MCP / LLM APIs")
+    ap.add_argument("--probe-all", action="store_true", help="like --probe, but probe every TCP listener owned by you")
+    ap.add_argument("--no-dns", action="store_true", help="do not resolve LLM API hostnames (disables the API-egress signal)")
     ap.add_argument("--osqueryi", help="path to osqueryi if it is not on PATH")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     ap.add_argument("--version", action="version", version=__version__)
@@ -672,7 +977,7 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
 
-    result = run_scan(Osquery(binary), deep=args.deep)
+    result = run_scan(Osquery(binary), deep=args.deep, probe=args.probe, probe_all=args.probe_all, use_dns=not args.no_dns)
     if args.json:
         print(json.dumps(result, indent=2))
     else:

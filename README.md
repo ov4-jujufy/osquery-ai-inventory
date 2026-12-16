@@ -3,7 +3,7 @@
 A single-file Python script that uses [osquery](https://osquery.io) to find the AI software running on a machine:
 
 - **Local LLM runtimes**: Ollama, LM Studio, llama.cpp, vLLM, MLX LM, Jan, GPT4All, LocalAI and others, including the ports they listen on and the models on disk
-- **Agents and agent hosts**: Claude Desktop, Claude Code, Cursor, Windsurf, VS Code, Codex CLI, Gemini CLI, Aider, Goose, OpenCode and Python agent frameworks
+- **Agents and agent hosts**: Claude Desktop, Claude Code, Cursor, Windsurf, VS Code, Hermes Agent, Codex CLI, Gemini CLI, Aider, Goose, OpenCode and Python agent frameworks
 - **MCP servers**
   - **Running**: HTTP/SSE servers (a process with a listening port) and stdio servers (a child process of an agent host)
   - **Configured**: servers declared in client config files, parsed into name, transport and command/URL
@@ -72,6 +72,9 @@ python3 ai_inventory.py                # table report
 sudo python3 ai_inventory.py           # recommended: see every user's processes
 python3 ai_inventory.py --json > inventory.json
 python3 ai_inventory.py --deep         # also search ~/*/.mcp.json, .cursor/mcp.json, .vscode/mcp.json (3 levels deep)
+python3 ai_inventory.py --probe        # also ask your own local listeners "are you MCP / an LLM API?"
+python3 ai_inventory.py --probe-all    # probe every TCP listener you own, not just suspects
+python3 ai_inventory.py --no-dns       # skip resolving LLM API hostnames
 python3 ai_inventory.py --osqueryi /path/to/osqueryi
 python3 ai_inventory.py --no-color
 ```
@@ -85,11 +88,32 @@ A scan takes roughly 10 seconds, most of it osquery startup per query.
 | Section | What it means |
 |---|---|
 | Local LLM runtimes | A matching process, plus its listening address. `ALL INTERFACES` (shown in red) means the API is reachable from the network, not just localhost. |
-| Models on disk | Ollama manifests, plus model files over 100 MB in the LM Studio, Hugging Face, GPT4All and Jan folders. |
+| Models on disk | Ollama manifests, plus model files over 100 MB in the LM Studio, Hugging Face, GPT4All, Jan and Hermes folders. |
 | Agents and agent hosts | Running agent apps and CLIs. Electron helper processes are ignored. |
 | MCP servers (running) | `HTTP/SSE server (listening)` is a process with a port. `stdio (child of host)` is a process spawned by an agent host or matching MCP naming. `stdio -> remote bridge` is `mcp-remote`, `mcp-proxy` or similar, which talks stdio locally and HTTP to a remote server. `#` is how many identical instances are running. |
-| MCP servers (configured) | Parsed from client config files: Claude Desktop, Claude Code (`~/.claude.json`, including per-project servers), Cursor, Windsurf, VS Code, Codex CLI, Gemini CLI, Zed, Cline and Goose (listed only, YAML is not parsed). |
+| MCP servers (configured) | Parsed from client config files: Claude Desktop, Claude Code (`~/.claude.json`, including per-project servers), Cursor, Windsurf, VS Code, Hermes Agent (`~/.hermes/config.yaml`, `mcp_servers` block), Codex CLI, Gemini CLI, Zed, Cline and Goose (listed only, its YAML is not parsed). |
 | AI-related listening ports | Listeners owned by anything classified above, plus the well-known ports 11434, 1234, 1337 and 4891. |
+
+## Custom-built MCP servers, LLMs and agents
+
+Name matching only finds tools the script already knows. For anything custom, the "Custom / unrecognized" section looks at behavior instead of names. A process is flagged by these signals, strongest first:
+
+| Signal | Example | Strength |
+|---|---|---|
+| **Source code** of the script an interpreter is running | `FastMCP(`, `StdioServerTransport`, `@modelcontextprotocol/sdk`, `import anthropic`, `chat.completions` | strong |
+| **Dependencies** next to the process's working directory | `anthropic`, `openai`, `mcp`, `langchain` in `requirements.txt`, `pyproject.toml` or `package.json` | strong |
+| **Connections** to a local LLM server | a process connected to `127.0.0.1:11434` (or any port a detected runtime listens on) | strong |
+| **Connections** to hosted LLM APIs | `api.anthropic.com`, `api.openai.com`, `openrouter.ai` and so on, matched by resolved IP | strong |
+| **Environment variable names** | `ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, `OLLAMA_HOST`, `MCP_*` (names only, values are never read) | weak |
+
+Confidence is **high** with two or more kinds of strong signal, **medium** with one, and **low** with only env var names.
+
+**`--probe`** is the closest thing to a definitive answer for HTTP. It sends an MCP `initialize` request (and `GET /sse`, `/api/tags`, `/v1/models`) to listeners owned by your user, on loopback only. A server that replies with a JSON-RPC `serverInfo` is an MCP server, and an OpenAI-compatible `/v1/models` response is an LLM API, whatever the process is called. It is opt-in because it makes requests to your own services.
+
+Still invisible or uncertain:
+- A **compiled stdio MCP server** (Go or Rust) with no recognizable name, not started by a known agent host, whose source cannot be read. osquery has no way to see what flows over its pipes.
+- **Hosted APIs behind CDNs** whose IPs change, so egress matching can miss.
+- Other users' processes, unless you run with `sudo`.
 
 ## How detection works
 
@@ -98,6 +122,8 @@ Everything starts as an osquery query. The script runs a few of them and classif
 | Signal | osquery tables |
 |---|---|
 | Runtimes, agents, MCP processes and parent/child relationships | `processes` |
+| Connections to LLM ports and APIs | `process_open_sockets` |
+| AI-related env var names | `process_envs` (key column only) |
 | Ports and bind address | `listening_ports` |
 | Config files and model files | `file`, `users` |
 | Installed software | `apps` (macOS), `npm_packages`, `python_packages`, `docker_containers` |
